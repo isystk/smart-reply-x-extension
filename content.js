@@ -34,6 +34,33 @@ function getTweetText(toolBar) {
   return null;
 }
 
+function getThreadContext(toolBar) {
+  if (!/\/status\/\d+/.test(location.pathname)) return null;
+
+  const cellInnerDiv = toolBar.closest('[data-testid="cellInnerDiv"]');
+  const targetArticle = toolBar.closest('article') ?? cellInnerDiv?.querySelector('article[data-testid="tweet"]');
+
+  const rootArticle = document.querySelector('article[data-testid="tweet"]');
+  if (!rootArticle || rootArticle === targetArticle) return null;
+
+  const rootText = rootArticle.querySelector('[data-testid="tweetText"]')?.innerText.trim();
+  if (!rootText) return null;
+
+  const parts = [rootText];
+
+  // 元投稿と返信先の間にあるツイート（親コメント）を順に収集
+  if (targetArticle) {
+    const articles = [...document.querySelectorAll('article[data-testid="tweet"]')];
+    const start = articles.indexOf(rootArticle);
+    const end = articles.indexOf(targetArticle);
+    if (start >= 0 && end > start + 1) {
+      const parentText = articles[end - 1].querySelector('[data-testid="tweetText"]')?.innerText.trim();
+      if (parentText && parentText !== rootText) parts.push(parentText);
+    }
+  }
+  return parts;
+}
+
 function getQuotedTweetText(attachmentsRoot) {
   const el = attachmentsRoot.querySelector('[data-testid="tweetText"]');
   return el?.innerText.trim() || null;
@@ -104,10 +131,20 @@ function selectEditorContents(editor) {
   selection.addRange(range);
 }
 
-function buildPrompt(promptTemplate, tweetText, draftText) {
-  if (!draftText) return promptTemplate + tweetText;
+function buildContextBlock(contextParts) {
+  if (!contextParts?.length) return '';
+  const [root, parent] = contextParts;
+  let block = `**【スレッド文脈：元の投稿】**\n${root}\n\n`;
+  if (parent) block += `**【スレッド文脈：直前のコメント】**\n${parent}\n\n`;
+  block += '**【返信対象のコメント】**\n';
+  return block;
+}
 
-  return `${promptTemplate}${tweetText}\n\n**【入力途中の返信】**\n${draftText}\n\n**【依頼】** この入力途中の文を自然に補完してください。出力は続きだけにして、すでに入力済みの文は繰り返さないでください。`;
+function buildPrompt(promptTemplate, tweetText, draftText, contextParts = null) {
+  const target = buildContextBlock(contextParts) + tweetText;
+  if (!draftText) return promptTemplate + target;
+
+  return `${promptTemplate}${target}\n\n**【入力途中の返信】**\n${draftText}\n\n**【依頼】** この入力途中の文を自然に補完してください。出力は続きだけにして、すでに入力済みの文は繰り返さないでください。`;
 }
 
 function buildQuotePrompt(promptTemplate, tweetText, draftText) {
@@ -202,7 +239,7 @@ async function handleAiButtonClick(toolBar, btn) {
     const response = await chrome.runtime.sendMessage({
       type: 'GENERATE_REPLY',
       tweetText,
-      prompt: buildPrompt(customPrompt || X_REPLY_DEFAULT_PROMPT, tweetText, draftText),
+      prompt: buildPrompt(customPrompt || X_REPLY_DEFAULT_PROMPT, tweetText, draftText, getThreadContext(toolBar)),
       apiKey,
     });
 
