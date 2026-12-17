@@ -1,10 +1,16 @@
+// 新UI（2026-12-16〜）は data-testid が廃止され textarea + aria-label。旧UIの contenteditable も併記。
 const TEXTAREA_SELECTORS = [
   '[data-testid="tweetTextarea_0"][contenteditable="true"]',
+  'textarea[aria-label="返信をポスト"]',
+  'textarea[aria-label="コメントを追加"]',
+  'textarea[aria-label="いまどうしてる?"]',
 ];
+const QUOTE_TEXTAREA_LABEL = 'コメントを追加';
+const MEDIA_BUTTON_SELECTOR = 'button[aria-label="メディアを追加"]';
+const POST_TEXT_SELECTOR = '[data-testid="tweetText"], [id$="-text"], div[dir="auto"][lang]';
 
 const AI_BTN_CLASS = 'smart-reply-ai-btn';
 const QUOTE_AI_BTN_CLASS = 'smart-reply-quote-btn';
-const QUOTE_AI_BTN_WRAPPER_CLASS = 'smart-reply-quote-btn-wrapper';
 let isGenerating = false;
 
 function isVisible(el) {
@@ -12,58 +18,79 @@ function isVisible(el) {
   return width > 0 && height > 0;
 }
 
-function getTweetText(toolBar) {
-  const sources = [
-    toolBar.closest('article'),
-    toolBar.closest('[data-testid="tweet"]'),
-    toolBar.closest('[role="dialog"]'),
-  ];
-  for (const src of sources) {
-    const el = src?.querySelector('[data-testid="tweetText"]');
-    if (el) return el.innerText.trim();
+function isTextarea(editor) {
+  return editor.tagName === 'TEXTAREA';
+}
+
+function isQuoteEditor(editor) {
+  if (editor.getAttribute('aria-label') === QUOTE_TEXTAREA_LABEL) return true;
+  return !!getLegacyQuoteComposerRoot(editor);
+}
+
+function topLevelArticles() {
+  return [...document.querySelectorAll('article')].filter(a => !a.parentElement?.closest('article'));
+}
+
+// root 配下の投稿本文要素（入力フォーム内を除く）
+function postTextElements(root, excludeForm = null) {
+  return [...root.querySelectorAll(POST_TEXT_SELECTOR)].filter(el => !(excludeForm && excludeForm.contains(el)));
+}
+
+function firstPostText(root, excludeForm = null) {
+  const el = postTextElements(root, excludeForm)[0];
+  return el ? el.innerText.trim() : null;
+}
+
+function getTweetText(editor) {
+  const form = editor.closest('form');
+  const root = editor.closest('article') ?? editor.closest('[role="dialog"]');
+  if (root) {
+    const text = firstPostText(root, form);
+    if (text) return text;
   }
 
-  const cellInnerDiv = toolBar.closest('[data-testid="cellInnerDiv"]');
-  const inlineTargetTweet = cellInnerDiv?.querySelector('article[data-testid="tweet"] [data-testid="tweetText"]');
-  if (inlineTargetTweet) return inlineTargetTweet.innerText.trim();
+  const cellInnerDiv = editor.closest('[data-testid="cellInnerDiv"]');
+  const inline = cellInnerDiv && firstPostText(cellInnerDiv, form);
+  if (inline) return inline;
 
-  for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
-    const el = article.querySelector('[data-testid="tweetText"]');
+  for (const article of topLevelArticles()) {
+    const el = postTextElements(article)[0];
     if (el && isVisible(el)) return el.innerText.trim();
   }
   return null;
 }
 
-function getThreadContext(toolBar) {
+function getThreadContext(editor) {
   if (!/\/status\/\d+/.test(location.pathname)) return null;
 
-  const cellInnerDiv = toolBar.closest('[data-testid="cellInnerDiv"]');
-  const targetArticle = toolBar.closest('article') ?? cellInnerDiv?.querySelector('article[data-testid="tweet"]');
-
-  const rootArticle = document.querySelector('article[data-testid="tweet"]');
+  const articles = topLevelArticles();
+  const targetArticle = editor.closest('article');
+  const rootArticle = articles[0];
   if (!rootArticle || rootArticle === targetArticle) return null;
 
-  const rootText = rootArticle.querySelector('[data-testid="tweetText"]')?.innerText.trim();
+  const rootText = firstPostText(rootArticle);
   if (!rootText) return null;
 
   const parts = [rootText];
 
   // 元投稿と返信先の間にあるツイート（親コメント）を順に収集
   if (targetArticle) {
-    const articles = [...document.querySelectorAll('article[data-testid="tweet"]')];
     const start = articles.indexOf(rootArticle);
     const end = articles.indexOf(targetArticle);
     if (start >= 0 && end > start + 1) {
-      const parentText = articles[end - 1].querySelector('[data-testid="tweetText"]')?.innerText.trim();
+      const parentText = firstPostText(articles[end - 1]);
       if (parentText && parentText !== rootText) parts.push(parentText);
     }
   }
   return parts;
 }
 
-function getQuotedTweetText(attachmentsRoot) {
-  const el = attachmentsRoot.querySelector('[data-testid="tweetText"]');
-  return el?.innerText.trim() || null;
+function getQuotedTweetText(editor) {
+  const container = editor.closest('[role="dialog"]') ?? editor.closest('form')?.parentElement ?? document.body;
+  const legacy = container.querySelector('[data-testid="attachments"] [data-testid="tweetText"]');
+  if (legacy) return legacy.innerText.trim();
+  const attachments = container.querySelector('[id$="-attachments"]');
+  return (attachments && firstPostText(attachments)) || firstPostText(container);
 }
 
 function findEditorNearToolBar(toolBar) {
@@ -78,11 +105,8 @@ function findEditorNearToolBar(toolBar) {
   return null;
 }
 
-function findEditorNearAnchor(anchor) {
-  return findEditorNearToolBar(anchor);
-}
-
 function getEditorText(editor) {
+  if (isTextarea(editor)) return editor.value.trim() ? editor.value.replace(/\n+$/, '') : '';
   const text = editor.innerText.replace(/\u200b/g, '').replace(/\n+$/, '');
   return text.trim() ? text : '';
 }
@@ -111,22 +135,17 @@ function waitForVisibleElement(selectors, timeout = 5000) {
 }
 
 function moveCaretToEnd(editor) {
+  if (isTextarea(editor)) {
+    const len = editor.value.length;
+    editor.setSelectionRange(len, len);
+    return;
+  }
   const selection = window.getSelection();
   if (!selection) return;
 
   const range = document.createRange();
   range.selectNodeContents(editor);
   range.collapse(false);
-  selection.removeAllRanges();
-  selection.addRange(range);
-}
-
-function selectEditorContents(editor) {
-  const selection = window.getSelection();
-  if (!selection) return;
-
-  const range = document.createRange();
-  range.selectNodeContents(editor);
   selection.removeAllRanges();
   selection.addRange(range);
 }
@@ -167,9 +186,23 @@ function normalizeContinuation(reply, draftText) {
   return text;
 }
 
+// textarea は React 管理。execCommand で input イベントを発火させ、反映されなければネイティブ setter で補う。
+function setTextareaValue(editor, text) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+  setter.call(editor, text);
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 function setEditorText(editor, text) {
   editor.focus();
   const normalized = text.trim();
+  if (isTextarea(editor)) {
+    editor.select();
+    document.execCommand('insertText', false, normalized);
+    if (editor.value !== normalized) setTextareaValue(editor, normalized);
+    moveCaretToEnd(editor);
+    return;
+  }
   document.execCommand('selectAll', false, null);
   const dt = new DataTransfer();
   dt.setData('text/plain', normalized);
@@ -184,7 +217,9 @@ function setEditorText(editor, text) {
 function appendTextToEditor(editor, text) {
   editor.focus();
   moveCaretToEnd(editor);
+  const before = editor.value;
   document.execCommand('insertText', false, text);
+  if (isTextarea(editor) && editor.value === before) setTextareaValue(editor, before + text);
 }
 
 async function insertTextIntoEditor(text, toolBar, editor = null, append = false) {
@@ -219,75 +254,37 @@ function createAiButton(className, title) {
   return btn;
 }
 
-async function handleAiButtonClick(toolBar, btn) {
+async function runGeneration(btn, editor, collect, build) {
   if (isGenerating) return;
-  if (!isExtensionAlive()) { toolBarObserver.disconnect(); return; }
+  if (!isExtensionAlive()) { observer.disconnect(); return; }
 
   isGenerating = true;
   btn.style.opacity = '0.5';
   btn.style.pointerEvents = 'none';
 
   try {
-    const tweetText = getTweetText(toolBar);
+    const tweetText = collect();
     if (!tweetText) return;
 
-    const editor = findEditorNearToolBar(toolBar) ?? await waitForVisibleElement(TEXTAREA_SELECTORS);
-    const draftText = editor ? getEditorText(editor) : '';
-    const { apiKey, customPrompt } = await chrome.storage.local.get(['apiKey', 'customPrompt']);
-    if (!apiKey) return;
-
-    const response = await chrome.runtime.sendMessage({
-      type: 'GENERATE_REPLY',
-      tweetText,
-      prompt: buildPrompt(customPrompt || X_REPLY_DEFAULT_PROMPT, tweetText, draftText, getThreadContext(toolBar)),
-      apiKey,
-    });
-
-    if (response?.success) {
-      const reply = normalizeContinuation(response.reply, draftText);
-      if (!reply && !draftText) return;
-      await insertTextIntoEditor(reply, toolBar, editor, !!draftText);
-    }
-  } catch {
-    if (!isExtensionAlive()) toolBarObserver.disconnect();
-  } finally {
-    isGenerating = false;
-    btn.style.opacity = '1';
-    btn.style.pointerEvents = 'auto';
-  }
-}
-
-async function handleQuoteButtonClick(attachmentsRoot, btn) {
-  if (isGenerating) return;
-  if (!isExtensionAlive()) { toolBarObserver.disconnect(); return; }
-
-  isGenerating = true;
-  btn.style.opacity = '0.5';
-  btn.style.pointerEvents = 'none';
-
-  try {
-    const tweetText = getQuotedTweetText(attachmentsRoot);
-    if (!tweetText) return;
-
-    const editor = findEditorNearAnchor(attachmentsRoot) ?? await waitForVisibleElement(TEXTAREA_SELECTORS);
-    const draftText = editor ? getEditorText(editor) : '';
+    const draftText = getEditorText(editor);
     const { apiKey, customPrompt, customQuotePrompt } = await chrome.storage.local.get(['apiKey', 'customPrompt', 'customQuotePrompt']);
     if (!apiKey) return;
 
     const response = await chrome.runtime.sendMessage({
       type: 'GENERATE_REPLY',
       tweetText,
-      prompt: buildQuotePrompt(customQuotePrompt || customPrompt || X_REPLY_DEFAULT_PROMPT, tweetText, draftText),
+      prompt: build(tweetText, draftText, customPrompt, customQuotePrompt),
       apiKey,
     });
 
     if (response?.success) {
       const reply = normalizeContinuation(response.reply, draftText);
       if (!reply && !draftText) return;
-      await insertTextIntoEditor(reply, attachmentsRoot, editor, !!draftText);
+      if (!editor.isConnected) editor = document.querySelector(TEXTAREA_SELECTORS.join(',')) ?? editor;
+      await insertTextIntoEditor(reply, editor, editor, !!draftText);
     }
   } catch {
-    if (!isExtensionAlive()) toolBarObserver.disconnect();
+    if (!isExtensionAlive()) observer.disconnect();
   } finally {
     isGenerating = false;
     btn.style.opacity = '1';
@@ -295,143 +292,98 @@ async function handleQuoteButtonClick(attachmentsRoot, btn) {
   }
 }
 
-function injectAiButton(toolBar) {
-  if (getQuoteAttachmentsRoot(toolBar)) return;
-  if (toolBar.querySelector(`.${AI_BTN_CLASS}`)) return;
-
-  const btn = createAiButton(AI_BTN_CLASS, 'AIで返信を生成');
-  if (isGenerating) {
-    btn.style.opacity = '0.5';
-    btn.style.pointerEvents = 'none';
-  }
-  btn.addEventListener('click', e => {
-    e.stopPropagation();
-    handleAiButtonClick(toolBar, btn).catch(() => {});
-  });
-  btn.addEventListener('pointerdown', e => {
-    e.stopPropagation();
-  });
-  toolBar.appendChild(btn);
+function handleAiButtonClick(editor, btn) {
+  return runGeneration(
+    btn,
+    editor,
+    () => getTweetText(editor),
+    (tweetText, draftText, customPrompt) =>
+      buildPrompt(customPrompt || X_REPLY_DEFAULT_PROMPT, tweetText, draftText, getThreadContext(editor)),
+  );
 }
 
-function getQuoteComposerRoot(anchor) {
+function handleQuoteButtonClick(editor, btn) {
+  return runGeneration(
+    btn,
+    editor,
+    () => getQuotedTweetText(editor),
+    (tweetText, draftText, customPrompt, customQuotePrompt) =>
+      buildQuotePrompt(customQuotePrompt || customPrompt || X_REPLY_DEFAULT_PROMPT, tweetText, draftText),
+  );
+}
+
+// 旧UI: 引用コンポーザーの判定
+function getLegacyQuoteComposerRoot(anchor) {
   let el = anchor;
   while (el && el !== document.body) {
     const attachmentsRoot = el.querySelector('[data-testid="attachments"]');
-    const editor = el.querySelector('[data-testid="tweetTextarea_0"][contenteditable="true"]');
-    const toolBar = el.querySelector('[data-testid="toolBar"]');
     const tweetText = attachmentsRoot?.querySelector('[data-testid="tweetText"]');
-
-    if (attachmentsRoot && editor && toolBar && tweetText && isVisible(editor) && isVisible(tweetText)) {
-      return el;
-    }
-
+    if (attachmentsRoot && tweetText && isVisible(tweetText)) return el;
     el = el.parentElement;
   }
-
   return null;
 }
 
-function isQuoteComposer(attachmentsRoot) {
-  return !!getQuoteComposerRoot(attachmentsRoot);
+// ボタンの差し込み先。新UI: 「メディアを追加」ボタンの親。旧UI: toolBar。
+function findButtonHost(editor) {
+  let el = editor.parentElement;
+  while (el && el !== document.body) {
+    const media = el.querySelector(MEDIA_BUTTON_SELECTOR);
+    if (media && isVisible(media)) return media.parentElement;
+    const toolBar = el.querySelector('[data-testid="toolBar"]');
+    if (toolBar && isVisible(toolBar)) {
+      return toolBar.querySelector('[data-testid="ScrollSnap-List"]') ?? toolBar.querySelector('nav') ?? toolBar;
+    }
+    el = el.parentElement;
+  }
+  return null;
 }
 
-function getQuoteAttachmentsRoot(anchor) {
-  const composerRoot = getQuoteComposerRoot(anchor);
-  return composerRoot?.querySelector('[data-testid="attachments"]') ?? null;
-}
+function injectButton(editor) {
+  const host = findButtonHost(editor);
+  if (!host) return;
 
-function getQuoteButtonHost(toolBar) {
-  return toolBar.querySelector('[data-testid="ScrollSnap-List"]')
-    ?? toolBar.querySelector('nav')
-    ?? toolBar;
-}
+  const quote = isQuoteEditor(editor);
+  const cls = quote ? QUOTE_AI_BTN_CLASS : AI_BTN_CLASS;
+  if (host.querySelector(`.${cls}`)) return;
+  host.querySelector(`.${quote ? AI_BTN_CLASS : QUOTE_AI_BTN_CLASS}`)?.remove();
 
-function injectQuoteButton(attachmentsRoot) {
-  const composerRoot = getQuoteComposerRoot(attachmentsRoot);
-  if (!composerRoot) return;
-
-  const toolBar = composerRoot.querySelector('[data-testid="toolBar"]');
-  if (!toolBar || !isVisible(toolBar)) return;
-  toolBar.querySelector(`.${AI_BTN_CLASS}`)?.remove();
-  if (toolBar.querySelector(`.${QUOTE_AI_BTN_CLASS}`)) return;
-
-  const host = getQuoteButtonHost(toolBar);
-  const wrapper = document.createElement('div');
-  wrapper.className = QUOTE_AI_BTN_WRAPPER_CLASS;
-  wrapper.setAttribute('role', 'presentation');
-  wrapper.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;position:relative;z-index:2147483647;';
-
-  const btn = createAiButton(QUOTE_AI_BTN_CLASS, 'AIで引用コメントを生成');
-  btn.style.zIndex = '2147483647';
+  const btn = createAiButton(cls, quote ? 'AIで引用コメントを生成' : 'AIで返信を生成');
   if (isGenerating) {
     btn.style.opacity = '0.5';
     btn.style.pointerEvents = 'none';
   }
-
-  const startGeneration = e => {
+  const run = e => {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
-    handleQuoteButtonClick(attachmentsRoot, btn).catch(() => {});
+    const current = findEditorNearToolBar(btn) ?? editor;
+    (quote ? handleQuoteButtonClick : handleAiButtonClick)(current, btn).catch(() => {});
   };
   const stopOnly = e => {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
   };
-
-  btn.addEventListener('pointerdown', startGeneration, true);
-  btn.addEventListener('mousedown', startGeneration, true);
+  btn.addEventListener('pointerdown', run, true);
+  btn.addEventListener('mousedown', run, true);
   btn.addEventListener('click', stopOnly, true);
-  wrapper.addEventListener('pointerdown', startGeneration, true);
-  wrapper.addEventListener('mousedown', startGeneration, true);
-  wrapper.addEventListener('click', stopOnly, true);
-  wrapper.appendChild(btn);
-  host.appendChild(wrapper);
+  host.appendChild(btn);
 }
 
-const toolBarObserver = new MutationObserver(mutations => {
-  for (const { addedNodes } of mutations) {
-    for (const node of addedNodes) {
-      if (node.nodeType !== Node.ELEMENT_NODE) continue;
-      const toolBars = node.matches('[data-testid="toolBar"]')
-        ? [node]
-        : node.querySelectorAll('[data-testid="toolBar"]');
-      for (const toolBar of toolBars) {
-        if (!isVisible(toolBar)) continue;
-
-        const attachmentsRoot = getQuoteAttachmentsRoot(toolBar);
-        if (attachmentsRoot) {
-          injectQuoteButton(attachmentsRoot);
-        } else {
-          injectAiButton(toolBar);
-        }
-      }
-
-      const attachmentsRoots = node.matches('[data-testid="attachments"]')
-        ? [node]
-        : node.querySelectorAll('[data-testid="attachments"]');
-      for (const attachmentsRoot of attachmentsRoots) {
-        if (isVisible(attachmentsRoot)) injectQuoteButton(attachmentsRoot);
-      }
-    }
+function scan() {
+  if (!isExtensionAlive()) { observer.disconnect(); return; }
+  for (const editor of document.querySelectorAll(TEXTAREA_SELECTORS.join(','))) {
+    if (isVisible(editor)) injectButton(editor);
   }
+}
+
+let scanQueued = false;
+const observer = new MutationObserver(() => {
+  if (scanQueued) return;
+  scanQueued = true;
+  requestAnimationFrame(() => { scanQueued = false; scan(); });
 });
 
-toolBarObserver.observe(document.body, { childList: true, subtree: true });
-
-for (const toolBar of document.querySelectorAll('[data-testid="toolBar"]')) {
-  if (!isVisible(toolBar)) continue;
-
-  const attachmentsRoot = getQuoteAttachmentsRoot(toolBar);
-  if (attachmentsRoot) {
-    injectQuoteButton(attachmentsRoot);
-  } else {
-    injectAiButton(toolBar);
-  }
-}
-
-for (const attachmentsRoot of document.querySelectorAll('[data-testid="attachments"]')) {
-  if (isVisible(attachmentsRoot)) injectQuoteButton(attachmentsRoot);
-}
+observer.observe(document.body, { childList: true, subtree: true });
+scan();
